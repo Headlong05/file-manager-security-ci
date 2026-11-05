@@ -1,94 +1,105 @@
 import io
 import stat
-import tempfile
-import unittest
 import zipfile
-from pathlib import Path
+
+import pytest
 
 from database import Database
 from manager import FileManager, MAX_ARCHIVE, MAX_TEXT, parse_xml, safe_name
 
 
-class SecurityTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-        self.db = Database(self.root / 'test.sqlite3')
-        self.alice = self.db.register('alice', 'password123')
-        self.bob = self.db.register('bob', 'password456')
-        self.fm = FileManager(self.db, self.root / 'data', self.alice)
-
-    def tearDown(self):
-        self.db.close()
-        self.tmp.cleanup()
-
-    def archive(self, entries):
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as z:
-            for name, content in entries:
-                z.writestr(name, content)
-        self.fm.write_bytes('attack.zip', buffer.getvalue())
-
-    def test_sql_injection_does_not_authenticate(self):
-        self.assertIsNone(self.db.authenticate("alice' OR 1=1 --", 'password123'))
-        self.assertEqual(self.db.authenticate('alice', 'password123'), self.alice)
-        self.assertIsNone(self.db.authenticate('alice', 'wrongpass'))
-
-    def test_path_traversal(self):
-        for name in ('../escape', '..\\escape', '/absolute', 'a/b', 'a\\b', '.', '..'):
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                safe_name(name)
-        self.assertFalse((self.root / 'escape').exists())
-
-    def test_xml_bomb_and_external_entity_rejected(self):
-        for data in (b'<!DOCTYPE x [<!ENTITY a "ha">]><x>&a;</x>',
-                     b'<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><x>&e;</x>'):
-            with self.subTest(data=data), self.assertRaises(ValueError):
-                parse_xml(data)
-        self.assertEqual(parse_xml(b'<x>ok</x>').text, 'ok')
-        with self.assertRaises(ValueError):
-            parse_xml(b'x' * (MAX_TEXT + 1))
-
-    def test_zip_slip_rejected_without_writing(self):
-        self.archive([('good.txt', b'ok'), ('../escape.txt', b'bad')])
-        with self.assertRaises(ValueError):
-            self.fm.extract_zip('attack.zip')
-        self.assertFalse((self.root / 'data' / 'escape.txt').exists())
-        self.assertFalse((self.fm.folder / 'good.txt').exists())
-
-    def test_zip_bomb_rejected(self):
-        self.archive([('large.txt', b'0' * (MAX_ARCHIVE + 1))])
-        with self.assertRaises(ValueError):
-            self.fm.extract_zip('attack.zip')
-        self.assertFalse((self.fm.folder / 'large.txt').exists())
-
-    def test_zip_symlink_rejected(self):
-        info = zipfile.ZipInfo('link')
-        info.create_system = 3
-        info.external_attr = (stat.S_IFLNK | 0o777) << 16
-        self.archive([(info, b'outside')])
-        with self.assertRaises(ValueError):
-            self.fm.extract_zip('attack.zip')
-
-    def test_ownership_and_overwrite(self):
-        self.fm.write_bytes('secret.txt', b'secret')
-        other = FileManager(self.db, self.root / 'data', self.bob)
-        with self.assertRaises(FileNotFoundError):
-            other.read_bytes('secret.txt')
-        self.archive([('secret.txt', b'changed')])
-        with self.assertRaises(FileExistsError):
-            self.fm.extract_zip('attack.zip')
-        self.assertEqual(self.fm.read_bytes('secret.txt'), b'secret')
-
-    def test_normal_zip_and_duplicate_input(self):
-        self.fm.write_bytes('a.txt', b'hello')
-        with self.assertRaises(ValueError):
-            self.fm.create_zip('bad.zip', ['a.txt', 'a.txt'])
-        self.fm.create_zip('good.zip', ['a.txt'])
-        self.fm.delete('a.txt')
-        self.assertEqual(self.fm.extract_zip('good.zip'), ['a.txt'])
-        self.assertEqual(self.fm.read_bytes('a.txt'), b'hello')
+@pytest.fixture
+def context(tmp_path):
+    db = Database(tmp_path / 'test.sqlite3')
+    try:
+        alice = db.register('alice', 'password123')
+        bob = db.register('bob', 'password456')
+        yield db, FileManager(db, tmp_path / 'data', alice), alice, bob, tmp_path
+    finally:
+        db.close()
 
 
-if __name__ == '__main__':
-    unittest.main()
+def make_archive(fm, entries):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for name, content in entries:
+            archive.writestr(name, content)
+    fm.write_bytes('attack.zip', buffer.getvalue())
+
+
+def test_sql_injection_does_not_authenticate(context):
+    db, _, alice, _, _ = context
+    assert db.authenticate("alice' OR 1=1 --", 'password123') is None
+    assert db.authenticate('alice', 'password123') == alice
+    assert db.authenticate('alice', 'wrongpass') is None
+
+
+@pytest.mark.parametrize('name', ['../escape', '..\\escape', '/absolute', 'a/b', 'a\\b', '.', '..'])
+def test_path_traversal(name):
+    with pytest.raises(ValueError):
+        safe_name(name)
+
+
+@pytest.mark.parametrize('data', [
+    b'<!DOCTYPE x [<!ENTITY a "ha">]><x>&a;</x>',
+    b'<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><x>&e;</x>',
+])
+def test_xml_bomb_and_external_entity_rejected(data):
+    with pytest.raises(ValueError):
+        parse_xml(data)
+
+
+def test_xml_valid_and_size_limit():
+    assert parse_xml(b'<x>ok</x>').text == 'ok'
+    with pytest.raises(ValueError):
+        parse_xml(b'x' * (MAX_TEXT + 1))
+
+
+def test_zip_slip_rejected_without_writing(context):
+    _, fm, _, _, root = context
+    make_archive(fm, [('good.txt', b'ok'), ('../escape.txt', b'bad')])
+    with pytest.raises(ValueError):
+        fm.extract_zip('attack.zip')
+    assert not (root / 'data' / 'escape.txt').exists()
+    assert not (fm.folder / 'good.txt').exists()
+
+
+def test_zip_bomb_rejected(context):
+    _, fm, _, _, _ = context
+    make_archive(fm, [('large.txt', b'0' * (MAX_ARCHIVE + 1))])
+    with pytest.raises(ValueError):
+        fm.extract_zip('attack.zip')
+    assert not (fm.folder / 'large.txt').exists()
+
+
+def test_zip_symlink_rejected(context):
+    _, fm, _, _, _ = context
+    info = zipfile.ZipInfo('link')
+    info.create_system = 3
+    info.external_attr = (stat.S_IFLNK | 0o777) << 16
+    make_archive(fm, [(info, b'outside')])
+    with pytest.raises(ValueError):
+        fm.extract_zip('attack.zip')
+
+
+def test_ownership_and_overwrite(context):
+    db, fm, _, bob, root = context
+    fm.write_bytes('secret.txt', b'secret')
+    other = FileManager(db, root / 'data', bob)
+    with pytest.raises(FileNotFoundError):
+        other.read_bytes('secret.txt')
+    make_archive(fm, [('secret.txt', b'changed')])
+    with pytest.raises(FileExistsError):
+        fm.extract_zip('attack.zip')
+    assert fm.read_bytes('secret.txt') == b'secret'
+
+
+def test_normal_zip_and_duplicate_input(context):
+    _, fm, _, _, _ = context
+    fm.write_bytes('a.txt', b'hello')
+    with pytest.raises(ValueError):
+        fm.create_zip('bad.zip', ['a.txt', 'a.txt'])
+    fm.create_zip('good.zip', ['a.txt'])
+    fm.delete('a.txt')
+    assert fm.extract_zip('good.zip') == ['a.txt']
+    assert fm.read_bytes('a.txt') == b'hello'
