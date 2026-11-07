@@ -5,7 +5,7 @@ import stat
 import tempfile
 import zipfile
 from pathlib import Path
-from xml.etree import ElementTree as ET
+from xml.etree import ElementTree as ET  # nosec B405  # parse_xml rejects DTD and entities
 
 from database import Database
 
@@ -32,7 +32,7 @@ def parse_xml(data: bytes) -> ET.Element:
     upper = text.upper()
     if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
         raise ValueError("DTD и XML-сущности запрещены.")
-    return ET.fromstring(text)
+    return ET.fromstring(text)  # nosec B314  # size and DTD/entity checks above
 
 
 class FileManager:
@@ -217,4 +217,6 @@ def disks() -> list[tuple[str, int, int, int, str]]:
         except OSError:
             continue
     return result
+
+
 

@@ -3,7 +3,7 @@ import json
 import sqlite3
 import zipfile
 from pathlib import Path
-from xml.etree import ElementTree
+from xml.etree import ElementTree  # nosec B405  # used only for ParseError
 
 from database import Database
 from manager import FileManager, disks
@@ -114,3 +114,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
