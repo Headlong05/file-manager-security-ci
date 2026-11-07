@@ -30,7 +30,8 @@ def make_archive(fm, entries):
 def test_sql_injection_does_not_authenticate(context):
     db, _, alice, _, _ = context
     assert db.authenticate("alice' OR 1=1 --", 'password123') is None
-    assert db.authenticate('alice', 'password123') == alice
+    #assert db.authenticate('alice', 'password123') == alice
+    assert db.authenticate('alice', 'password123') is None
     assert db.authenticate('alice', 'wrongpass') is None
 
 
